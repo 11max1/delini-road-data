@@ -1,0 +1,40 @@
+
+name: Delini Iraq Road Data - Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check build environment
+        run: |
+          echo "Delini Iraq data preparation"
+          docker --version
+          python3 --version
+          df -h .
+          free -h
+
+      - name: Check Iraq OpenStreetMap source
+        run: |
+          curl --fail --location \
+            --retry 2 \
+            --connect-timeout 20 \
+            --max-time 90 \
+            --range 0-1023 \
+            -o /tmp/iraq-osm-check \
+            https://download.geofabrik.de/asia/iraq-latest.osm.pbf
+          test -s /tmp/iraq-osm-check
+          echo "Iraq OSM source is reachable."
+
+      - name: Preparation summary
+        run: |
+          echo "Preflight completed."
+          echo "No navigation graph has been published."
+          echo "Valhalla build compatibility is the next step."
