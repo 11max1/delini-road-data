@@ -1,0 +1,270 @@
+# Delini — Iraq graph builder (operator-initiated, NO publishing).
+# This workflow is an EXPERIMENT. A green build does not establish Android compatibility.
+name: Delini Iraq Valhalla Graph - Build and Validate
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type BUILD-IRAQ to confirm a resource-intensive full-country build'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delini-iraq-graph-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ inputs.confirmation == 'BUILD-IRAQ' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VALHALLA_IMAGE: ghcr.io/gis-ops/docker-valhalla/valhalla:3.5.1@sha256:e92260fff510e757210f13e5851e429b1fa46e98260f5f1d9095d33b1df41dcf
+      WORK: ${{ runner.temp }}/delini-iraq
+    steps:
+      - name: Inspect available resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          docker --version
+          df -h "$RUNNER_TEMP"
+          free -h
+          echo 'IMPORTANT: no data will be published from this workflow.'
+
+      - name: Download real Iraq OpenStreetMap extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 5 \
+            --connect-timeout 30 --max-time 1200 \
+            --output "$WORK/iraq-latest.osm.pbf.part" \
+            https://download.geofabrik.de/asia/iraq-latest.osm.pbf
+          test "$(stat -c%s "$WORK/iraq-latest.osm.pbf.part")" -gt 1000000
+          mv "$WORK/iraq-latest.osm.pbf.part" "$WORK/iraq-latest.osm.pbf"
+          sha256sum "$WORK/iraq-latest.osm.pbf" | tee "$WORK/osm-source.sha256"
+          df -h "$RUNNER_TEMP"
+
+      - name: Build Valhalla graph from Iraq OSM data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$VALHALLA_IMAGE"
+          docker run --rm \
+            --volume "$WORK:/custom_files" \
+            --env build_tar=True \
+            --env build_time_zones=True \
+            --env build_admins=True \
+            --env serve_tiles=False \
+            --env server_threads=2 \
+            "$VALHALLA_IMAGE"
+          df -h "$RUNNER_TEMP"
+
+      - name: Verify graph archive and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph="$(find "$WORK" -maxdepth 4 -type f -name '*tiles*.tar' -print -quit)"
+          test -n "$graph" && test -s "$graph" || {
+            echo 'ERROR: No real Valhalla graph TAR was produced.' >&2
+            exit 1
+          }
+          export GRAPH="$graph"
+          python3 - <<'PY'
+          import os, tarfile
+          path = os.environ['GRAPH']
+          count = 0
+          total = 0
+          with tarfile.open(path, 'r:') as archive:
+              for member in archive:
+                  if member.isfile() and member.name.endswith('.gph'):
+                      if member.size < 272:
+                          raise SystemExit(f'Invalid tiny graph tile: {member.name}')
+                      count += 1
+                      total += member.size
+          if count < 10:
+              raise SystemExit(f'Insufficient graph tiles: {count}')
+          print(f'Graph tiles: {count}; total tile payload bytes: {total}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as report:
+              report.write('## Delini Iraq Graph Build — source validation only\n')
+              report.write(f'- Real .gph tiles: {count}\n')
+              report.write(f'- Graph archive bytes: {os.stat(path).st_size}\n')
+              report.write('- No route-engine integration test; Android Valhalla Mobile 0.6.4 compatibility NOT proven.\n')
+              report.write('- Nothing published. No GitHub Release created.\n')
+          PY
+          sha256sum "$graph" | tee "$WORK/graph.sha256"
+          tar -tf "$graph" | grep -m 1 '\.gph$' || true
+          echo 'Validation completed without publishing.'
+
+      - name: Stage small enough graph for temporary inspection
+        id: stage_graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph="$(find "$WORK" -maxdepth 4 -type f -name '*tiles*.tar' -print -quit)"
+          bytes="$(stat -c%s "$graph")"
+          if (( bytes <= 350000000 )); then
+            mkdir -p "$RUNNER_TEMP/delini-inspection"
+            cp "$graph" "$RUNNER_TEMP/delini-inspection/iraq-valhalla-UNVERIFIED.tar"
+            cp "$WORK/graph.sha256" "$RUNNER_TEMP/delini-inspection/graph.sha256"
+            echo 'upload=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Graph is larger than 350MB; skipping artifact to conserve free Actions storage.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'upload=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save temporary unverified graph artifact
+        if: steps.stage_graph.outputs.upload == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          path: ${{ runner.temp }}/delini-inspection/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Report failure guidance
+        if: failure()
+        shell: bash
+        run: |
+          echo '## Build failed (no release published)' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Inspect the failing step. A failure can reflect runner disk/RAM/time limits or a change in input data or builder.' >> "$GITHUB_STEP_SUMMARY"
+          df -h "$RUNNER_TEMP" || true
+# Delini — Iraq graph builder (operator-initiated, NO publishing).
+# This workflow is an EXPERIMENT. A green build does not establish Android compatibility.
+name: Delini Iraq Valhalla Graph - Build and Validate
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type BUILD-IRAQ to confirm a resource-intensive full-country build'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delini-iraq-graph-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ inputs.confirmation == 'BUILD-IRAQ' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VALHALLA_IMAGE: ghcr.io/gis-ops/docker-valhalla/valhalla:3.5.1@sha256:e92260fff510e757210f13e5851e429b1fa46e98260f5f1d9095d33b1df41dcf
+      WORK: ${{ runner.temp }}/delini-iraq
+    steps:
+      - name: Inspect available resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          docker --version
+          df -h "$RUNNER_TEMP"
+          free -h
+          echo 'IMPORTANT: no data will be published from this workflow.'
+
+      - name: Download real Iraq OpenStreetMap extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 5 \
+            --connect-timeout 30 --max-time 1200 \
+            --output "$WORK/iraq-latest.osm.pbf.part" \
+            https://download.geofabrik.de/asia/iraq-latest.osm.pbf
+          test "$(stat -c%s "$WORK/iraq-latest.osm.pbf.part")" -gt 1000000
+          mv "$WORK/iraq-latest.osm.pbf.part" "$WORK/iraq-latest.osm.pbf"
+          sha256sum "$WORK/iraq-latest.osm.pbf" | tee "$WORK/osm-source.sha256"
+          df -h "$RUNNER_TEMP"
+
+      - name: Build Valhalla graph from Iraq OSM data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$VALHALLA_IMAGE"
+          docker run --rm \
+            --volume "$WORK:/custom_files" \
+            --env build_tar=True \
+            --env build_time_zones=True \
+            --env build_admins=True \
+            --env serve_tiles=False \
+            --env server_threads=2 \
+            "$VALHALLA_IMAGE"
+          df -h "$RUNNER_TEMP"
+
+      - name: Verify graph archive and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph="$(find "$WORK" -maxdepth 4 -type f -name '*tiles*.tar' -print -quit)"
+          test -n "$graph" && test -s "$graph" || {
+            echo 'ERROR: No real Valhalla graph TAR was produced.' >&2
+            exit 1
+          }
+          export GRAPH="$graph"
+          python3 - <<'PY'
+          import os, tarfile
+          path = os.environ['GRAPH']
+          count = 0
+          total = 0
+          with tarfile.open(path, 'r:') as archive:
+              for member in archive:
+                  if member.isfile() and member.name.endswith('.gph'):
+                      if member.size < 272:
+                          raise SystemExit(f'Invalid tiny graph tile: {member.name}')
+                      count += 1
+                      total += member.size
+          if count < 10:
+              raise SystemExit(f'Insufficient graph tiles: {count}')
+          print(f'Graph tiles: {count}; total tile payload bytes: {total}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as report:
+              report.write('## Delini Iraq Graph Build — source validation only\n')
+              report.write(f'- Real .gph tiles: {count}\n')
+              report.write(f'- Graph archive bytes: {os.stat(path).st_size}\n')
+              report.write('- No route-engine integration test; Android Valhalla Mobile 0.6.4 compatibility NOT proven.\n')
+              report.write('- Nothing published. No GitHub Release created.\n')
+          PY
+          sha256sum "$graph" | tee "$WORK/graph.sha256"
+          tar -tf "$graph" | grep -m 1 '\.gph$' || true
+          echo 'Validation completed without publishing.'
+
+      - name: Stage small enough graph for temporary inspection
+        id: stage_graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph="$(find "$WORK" -maxdepth 4 -type f -name '*tiles*.tar' -print -quit)"
+          bytes="$(stat -c%s "$graph")"
+          if (( bytes <= 350000000 )); then
+            mkdir -p "$RUNNER_TEMP/delini-inspection"
+            cp "$graph" "$RUNNER_TEMP/delini-inspection/iraq-valhalla-UNVERIFIED.tar"
+            cp "$WORK/graph.sha256" "$RUNNER_TEMP/delini-inspection/graph.sha256"
+            echo 'upload=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Graph is larger than 350MB; skipping artifact to conserve free Actions storage.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'upload=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save temporary unverified graph artifact
+        if: steps.stage_graph.outputs.upload == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          path: ${{ runner.temp }}/delini-inspection/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Report failure guidance
+        if: failure()
+        shell: bash
+        run: |
+          echo '## Build failed (no release published)' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Inspect the failing step. A failure can reflect runner disk/RAM/time limits or a change in input data or builder.' >> "$GITHUB_STEP_SUMMARY"
+          df -h "$RUNNER_TEMP" || true
