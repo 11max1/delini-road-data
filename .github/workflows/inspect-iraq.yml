@@ -1,95 +1,396 @@
-# Delini: Inspect the graph produced by the successful Iraq build.
-# Read-only, manual and never publishes a release or changes the Android app.
-name: Delini Iraq Graph - Inspect Existing Build
+set -euo pipefail
 
-on:
-  workflow_dispatch:
+cd "$RUNNER_TEMP/delini-inspect"
 
-permissions:
-  actions: read
-  contents: read
+test -s iraq-valhalla-UNVERIFIED.tar
 
-jobs:
-  inspect:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - name: Download graph from successful run (no rebuild)
-        uses: actions/download-artifact@v4
-        with:
-          name: delini-iraq-graph-UNVERIFIED
-          run-id: 46229180137
-          github-token: ${{ github.token }}
-          repository: 11max1/delini-road-data
-          path: ${{ runner.temp }}/delini-inspect
+printf '%s  %s\n' \
+  "$GRAPH_SHA256" \
+  iraq-valhalla-UNVERIFIED.tar \
+  | sha256sum --check --status
 
-      - name: Validate full graph and summarize
-        shell: bash
-        env:
-          GRAPH_SHA256: dd838ff747d8aed3b73c3b72abf85bab0470c084eb32bc6efe2e3e91c68aae2b
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/delini-inspect"
-          test -s iraq-valhalla-UNVERIFIED.tar
-          printf '%s  %s\n' "$GRAPH_SHA256" iraq-valhalla-UNVERIFIED.tar | sha256sum --check --status
-          python3 - <<'PY'
-          from collections import Counter
-          from pathlib import Path
-          import hashlib, os, tarfile
+python3 - <<'PY'
+from collections import Counter
+from pathlib import Path, PurePosixPath
+import hashlib
+import os
+import re
+import struct
+import tarfile
 
-          graph = Path(os.environ['RUNNER_TEMP']) / 'delini-inspect' / 'iraq-valhalla-UNVERIFIED.tar'
-          seen = set()
-          levels = Counter()
-          tiles = 0
-          total = 0
-          with tarfile.open(graph, 'r:') as archive:
-              for member in archive:
-                  if member.isdir():
-                      continue
-                  if not member.isfile():
-                      raise SystemExit(f'Unexpected non-regular TAR entry: {member.name}')
-                  if member.name.startswith('/') or '..' in Path(member.name).parts:
-                      raise SystemExit(f'Unsafe TAR path: {member.name}')
-                  if member.name in seen:
-                      raise SystemExit(f'Duplicate TAR entry: {member.name}')
-                  seen.add(member.name)
-                  if not member.name.endswith('.gph'):
-                      raise SystemExit(f'Unexpected file in Valhalla graph: {member.name}')
-                  if member.size < 272:
-                      raise SystemExit(f'Tile too small: {member.name} ({member.size})')
-                  tiles += 1
-                  total += member.size
-                  parts = Path(member.name).parts
-                  level = parts[0] if parts else '(unknown)'
-                  levels[level] += 1
-          if tiles != 767:
-              raise SystemExit(f'Graph tile count changed: {tiles} (expected 767)')
-          digest = hashlib.sha256(graph.read_bytes()).hexdigest()
-          if digest != os.environ['GRAPH_SHA256']:
-              raise SystemExit('SHA-256 mismatch')
-          report = Path(os.environ['RUNNER_TEMP']) / 'delini-inspect' / 'inspection.md'
-          report.write_text(
-              '# Delini Iraq graph — archive inspection\n\n'
-              f'- Source: GitHub Actions run 46229180137\n'
-              f'- Archive bytes: {graph.stat().st_size:,}\n'
-              f'- SHA-256: `{digest}`\n'
-              f'- Verified graph tiles: {tiles}\n'
-              f'- Total graph tile payload bytes: {total:,}\n'
-              f'- Tile path prefix counts: {dict(sorted(levels.items()))}\n\n'
-              '**Limitations:** Archive integrity does NOT prove that routing queries work, '
-              'that administrative/timezone information is correct, or that the Android '
-              'Valhalla Mobile runtime is compatible. No release was published.\n',
-              encoding='utf-8'
-          )
-          print(report.read_text(encoding='utf-8'))
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
-              out.write(report.read_text(encoding='utf-8'))
-          PY
+# ============================================================
+# Delini - Iraq Valhalla Graph Inspection
+# ============================================================
 
-      - name: Upload SMALL inspection report only
-        uses: actions/upload-artifact@v4
-        with:
-          name: delini-iraq-inspection-report
-          path: ${{ runner.temp }}/delini-inspect/inspection.md
-          retention-days: 7
-          if-no-files-found: error
+EXPECTED_TILES = 767
+MIN_TILE_SIZE = 272
+
+INDEX_FILE = "index.bin"
+INDEX_FORMAT = "<QLL"
+INDEX_ENTRY_SIZE = struct.calcsize(INDEX_FORMAT)
+
+workdir = (
+    Path(os.environ["RUNNER_TEMP"])
+    / "delini-inspect"
+)
+
+graph = workdir / "iraq-valhalla-UNVERIFIED.tar"
+report = workdir / "inspection.md"
+
+expected_sha256 = os.environ["GRAPH_SHA256"].strip().lower()
+
+seen = set()
+levels = Counter()
+tile_records = {}
+index_records = {}
+
+tiles = 0
+total = 0
+index_data = None
+
+# ============================================================
+# 1. Verify archive existence
+# ============================================================
+
+if not graph.is_file():
+    raise SystemExit("Graph archive does not exist")
+
+archive_size = graph.stat().st_size
+
+if archive_size == 0:
+    raise SystemExit("Graph archive is empty")
+
+print(f"Archive size: {archive_size:,} bytes")
+
+# ============================================================
+# 2. Verify SHA-256 without loading archive into RAM
+# ============================================================
+
+sha256 = hashlib.sha256()
+
+with graph.open("rb") as source:
+    while True:
+        chunk = source.read(8 * 1024 * 1024)
+
+        if not chunk:
+            break
+
+        sha256.update(chunk)
+
+digest = sha256.hexdigest()
+
+if digest != expected_sha256:
+    raise SystemExit(
+        f"SHA-256 mismatch: {digest}"
+    )
+
+print(f"SHA-256 verified: {digest}")
+
+# ============================================================
+# 3. Inspect TAR archive
+# ============================================================
+
+with tarfile.open(graph, "r:") as archive:
+
+    for position, member in enumerate(archive):
+
+        name = member.name
+        path = PurePosixPath(name)
+
+        # Reject unsafe archive paths
+        if (
+            not name
+            or path.is_absolute()
+            or ".." in path.parts
+            or "\\" in name
+        ):
+            raise SystemExit(
+                f"Unsafe TAR path: {name}"
+            )
+
+        # Reject duplicate entries
+        if name in seen:
+            raise SystemExit(
+                f"Duplicate TAR entry: {name}"
+            )
+
+        seen.add(name)
+
+        # Official Valhalla index must be first
+        if position == 0 and name != INDEX_FILE:
+            raise SystemExit(
+                "Valhalla index.bin is not the first TAR entry"
+            )
+
+        if member.isdir():
+            continue
+
+        # Reject links and other unexpected entry types
+        if not member.isfile():
+            raise SystemExit(
+                f"Unexpected non-regular TAR entry: {name}"
+            )
+
+        # Validate archive boundaries
+        if (
+            member.offset_data < 0
+            or member.size < 0
+            or member.offset_data + member.size > archive_size
+        ):
+            raise SystemExit(
+                f"Invalid TAR entry boundaries: {name}"
+            )
+
+        # ====================================================
+        # 4. Read and validate official Valhalla index.bin
+        # ====================================================
+
+        if name == INDEX_FILE:
+
+            expected_index_size = (
+                EXPECTED_TILES * INDEX_ENTRY_SIZE
+            )
+
+            if member.size != expected_index_size:
+                raise SystemExit(
+                    f"Invalid Valhalla index size: "
+                    f"{member.size} bytes "
+                    f"(expected {expected_index_size})"
+                )
+
+            if member.offset_data != tarfile.BLOCKSIZE:
+                raise SystemExit(
+                    "Unexpected index.bin data offset"
+                )
+
+            index_file = archive.extractfile(member)
+
+            if index_file is None:
+                raise SystemExit("Cannot read index.bin")
+
+            with index_file:
+                index_data = index_file.read()
+
+            if len(index_data) != member.size:
+                raise SystemExit(
+                    "Incomplete index.bin payload"
+                )
+
+            print(
+                f"Valhalla index found: "
+                f"{member.size:,} bytes"
+            )
+
+            continue
+
+        # ====================================================
+        # 5. Validate graph tiles
+        # ====================================================
+
+        if not name.endswith(".gph"):
+            raise SystemExit(
+                f"Unexpected file in Valhalla graph: {name}"
+            )
+
+        if member.size < MIN_TILE_SIZE:
+            raise SystemExit(
+                f"Tile too small: "
+                f"{name} ({member.size} bytes)"
+            )
+
+        # Validate Valhalla tile path
+        if not re.fullmatch(
+            r"[0-3]/(?:[0-9]{3}/)*[0-9]{3}\.gph",
+            name
+        ):
+            raise SystemExit(
+                f"Invalid Valhalla tile path: {name}"
+            )
+
+        level = int(path.parts[0])
+
+        tile_number = int(
+            "".join(path.parts[1:])[:-4]
+        )
+
+        # GraphId layout used by Valhalla
+        if tile_number >= (1 << 22):
+            raise SystemExit(
+                f"Tile number exceeds GraphId capacity: {name}"
+            )
+
+        graph_id = level | (tile_number << 3)
+
+        if graph_id in tile_records:
+            raise SystemExit(
+                f"Duplicate GraphId: {graph_id}"
+            )
+
+        tile_records[graph_id] = (
+            member.offset_data,
+            member.size,
+            name,
+        )
+
+        tiles += 1
+        total += member.size
+        levels[level] += 1
+
+# ============================================================
+# 6. Verify expected graph tile count
+# ============================================================
+
+if tiles != EXPECTED_TILES:
+    raise SystemExit(
+        f"Graph tile count changed: "
+        f"{tiles} (expected {EXPECTED_TILES})"
+    )
+
+if index_data is None:
+    raise SystemExit(
+        "Required Valhalla index.bin is missing"
+    )
+
+print(f"Graph tile count verified: {tiles}")
+
+# ============================================================
+# 7. Verify every index entry against actual TAR contents
+#
+# Official index format:
+# uint64 offset
+# uint32 tile_id
+# uint32 size
+# ============================================================
+
+for offset, graph_id, size in struct.iter_unpack(
+    INDEX_FORMAT,
+    index_data
+):
+
+    if graph_id in index_records:
+        raise SystemExit(
+            f"Duplicate GraphId in index.bin: {graph_id}"
+        )
+
+    if graph_id not in tile_records:
+        raise SystemExit(
+            f"Index references unknown GraphId: {graph_id}"
+        )
+
+    expected_offset, expected_size, tile_name = (
+        tile_records[graph_id]
+    )
+
+    if offset != expected_offset:
+        raise SystemExit(
+            f"Index offset mismatch for {tile_name}: "
+            f"{offset} != {expected_offset}"
+        )
+
+    if size != expected_size:
+        raise SystemExit(
+            f"Index size mismatch for {tile_name}: "
+            f"{size} != {expected_size}"
+        )
+
+    if offset + size > archive_size:
+        raise SystemExit(
+            f"Index points outside archive: {tile_name}"
+        )
+
+    index_records[graph_id] = (
+        offset,
+        size,
+    )
+
+if len(index_records) != EXPECTED_TILES:
+    raise SystemExit(
+        f"Invalid index entry count: "
+        f"{len(index_records)}"
+    )
+
+if set(index_records) != set(tile_records):
+    raise SystemExit(
+        "Index and graph tile identifiers do not match"
+    )
+
+print(
+    f"All {len(index_records)} Valhalla "
+    f"index entries verified"
+)
+
+# ============================================================
+# 8. Generate inspection report
+# ============================================================
+
+level_counts = dict(sorted(levels.items()))
+
+report_text = (
+    "# Delini Iraq graph - archive inspection\n\n"
+    "## Archive information\n\n"
+    "- Source: GitHub Actions run 46229180137\n"
+    f"- Archive: `{graph.name}`\n"
+    f"- Archive bytes: {archive_size:,}\n"
+    f"- SHA-256: `{digest}`\n"
+    f"- Verified graph tiles: {tiles}\n"
+    f"- Total graph tile payload bytes: {total:,}\n"
+    f"- Tile level counts: {level_counts}\n\n"
+
+    "## Verification results\n\n"
+    "- Archive existence: PASS\n"
+    "- SHA-256 integrity: PASS\n"
+    "- TAR path safety: PASS\n"
+    "- Duplicate entry detection: PASS\n"
+    "- Graph tile count: PASS\n"
+    "- Graph tile minimum size: PASS\n"
+    "- GraphId path validation: PASS\n"
+    "- Valhalla index.bin presence: PASS\n"
+    "- Valhalla index.bin position: PASS\n"
+    "- Valhalla index.bin size: PASS\n"
+    f"- Verified index entries: {len(index_records)}\n"
+    "- Index GraphId validation: PASS\n"
+    "- Index offset validation: PASS\n"
+    "- Index tile size validation: PASS\n"
+    "- Index-to-TAR consistency: PASS\n\n"
+
+    "## Limitations\n\n"
+    "Archive integrity does NOT prove that routing queries "
+    "work, that administrative/timezone information is "
+    "correct, or that the Android Valhalla Mobile runtime "
+    "is compatible.\n\n"
+
+    "- Runtime routing verification: PENDING\n"
+    "- Android runtime compatibility: PENDING\n"
+    "- Administrative data verification: PENDING\n"
+    "- Timezone data verification: PENDING\n"
+    "- Release publication: NOT PUBLISHED\n\n"
+
+    "**Status: ARCHIVE STRUCTURE VERIFIED - "
+    "RUNTIME UNVERIFIED**\n"
+)
+
+report.write_text(
+    report_text,
+    encoding="utf-8"
+)
+
+print()
+print(report_text)
+
+# ============================================================
+# 9. Write GitHub Actions step summary
+# ============================================================
+
+with open(
+    os.environ["GITHUB_STEP_SUMMARY"],
+    "a",
+    encoding="utf-8"
+) as out:
+    out.write(report_text)
+
+print()
+print("=" * 60)
+print("DELINI IRAQ VALHALLA ARCHIVE INSPECTION PASSED")
+print("=" * 60)
+
+PY
