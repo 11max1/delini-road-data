@@ -1,0 +1,381 @@
+name: Delini Iraq Graph - Runtime Routing Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  routing-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    env:
+      VALHALLA_IMAGE: ghcr.io/gis-ops/docker-valhalla/valhalla:3.5.1@sha256:e92260fff510e757210f13e5851e429b1fa46e98260f5f1d9095d33b1df41dcf
+      GRAPH_SHA256: dd838ff747d8aed3b73c3b72abf85bab0470c084eb32bc6efe2e3e91c68aae2b
+
+    steps:
+      - name: Download verified Iraq archive
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          run-id: 46229180137
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/delini-routing
+
+      - name: Verify graph integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/delini-routing"
+
+          test -s iraq-valhalla-UNVERIFIED.tar
+
+          printf '%s  %s\n' \
+            "$GRAPH_SHA256" \
+            iraq-valhalla-UNVERIFIED.tar \
+            | sha256sum --check
+
+          mkdir -p empty-tiles
+          mkdir -p results
+
+      - name: Prepare original Valhalla runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/delini-routing"
+
+          docker pull "$VALHALLA_IMAGE"
+
+          docker run --rm \
+            --network none \
+            --entrypoint valhalla_build_config \
+            "$VALHALLA_IMAGE" \
+            > valhalla.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("valhalla.json")
+          config = json.loads(path.read_text())
+
+          mjolnir = config["mjolnir"]
+
+          mjolnir["tile_extract"] = (
+              "/graph/iraq-valhalla-UNVERIFIED.tar"
+          )
+
+          mjolnir["tile_dir"] = "/graph/empty-tiles"
+
+          mjolnir.pop("tile_url", None)
+          mjolnir.pop("tile_url_gz", None)
+          mjolnir.pop("tile_url_user_pw", None)
+
+          path.write_text(
+              json.dumps(config, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Valhalla configuration prepared")
+          PY
+
+      - name: Test real offline routing in Iraq
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/delini-routing"
+
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import subprocess
+          import time
+          from pathlib import Path
+
+          image = os.environ["VALHALLA_IMAGE"]
+          root = Path.cwd()
+          results = root / "results"
+
+          cities = {
+              "Nasiriyah": (31.0579, 46.2575),
+              "Baghdad": (33.3152, 44.3661),
+              "Basra": (30.5085, 47.7804),
+              "Najaf": (32.0003, 44.3359),
+              "Karbala": (32.6160, 44.0249),
+              "Erbil": (36.1911, 44.0092),
+              "Mosul": (36.3350, 43.1189),
+              "Kirkuk": (35.4681, 44.3922),
+              "Amarah": (31.8356, 47.1448),
+          }
+
+          tests = [
+              ("Nasiriyah urban",
+               cities["Nasiriyah"],
+               (31.0435, 46.2725)),
+
+              ("Baghdad urban",
+               cities["Baghdad"],
+               (33.3380, 44.4010)),
+
+              ("Basra urban",
+               cities["Basra"],
+               (30.5255, 47.8110)),
+
+              ("Nasiriyah to Basra",
+               cities["Nasiriyah"],
+               cities["Basra"]),
+
+              ("Nasiriyah to Baghdad",
+               cities["Nasiriyah"],
+               cities["Baghdad"]),
+
+              ("Nasiriyah to Amarah",
+               cities["Nasiriyah"],
+               cities["Amarah"]),
+
+              ("Baghdad to Najaf",
+               cities["Baghdad"],
+               cities["Najaf"]),
+
+              ("Najaf to Karbala",
+               cities["Najaf"],
+               cities["Karbala"]),
+
+              ("Baghdad to Erbil",
+               cities["Baghdad"],
+               cities["Erbil"]),
+
+              ("Erbil to Mosul",
+               cities["Erbil"],
+               cities["Mosul"]),
+
+              ("Kirkuk to Baghdad",
+               cities["Kirkuk"],
+               cities["Baghdad"]),
+
+              ("Basra to Baghdad",
+               cities["Basra"],
+               cities["Baghdad"]),
+          ]
+
+          passed = 0
+          failed = 0
+
+          report = [
+              "# Delini Iraq Runtime Routing Test",
+              "",
+              "- Engine: Valhalla 3.5.1",
+              "- Source run: 46229180137",
+              "- Network: disabled during routing",
+              "- Graph rebuild: NO",
+              "",
+              "| Route | Status | Distance | Duration |",
+              "|---|---|---|---|",
+          ]
+
+          for number, (name, start, end) in enumerate(tests, 1):
+
+              print(f"\nTesting: {name}", flush=True)
+
+              request = {
+                  "locations": [
+                      {
+                          "lat": start[0],
+                          "lon": start[1],
+                          "type": "break"
+                      },
+                      {
+                          "lat": end[0],
+                          "lon": end[1],
+                          "type": "break"
+                      }
+                  ],
+                  "costing": "auto",
+                  "units": "kilometers",
+                  "language": "en-US"
+              }
+
+              prefix = results / f"route-{number:02d}"
+
+              command = [
+                  "docker", "run", "--rm",
+                  "--network", "none",
+                  "--mount",
+                  f"type=bind,source={root},target=/graph,readonly",
+                  "--entrypoint", "valhalla_service",
+                  image,
+                  "/graph/valhalla.json",
+                  "route",
+                  json.dumps(request)
+              ]
+
+              started = time.monotonic()
+
+              try:
+                  process = subprocess.run(
+                      command,
+                      capture_output=True,
+                      text=True,
+                      timeout=180
+                  )
+
+                  prefix.with_suffix(".log").write_text(
+                      process.stderr,
+                      encoding="utf-8"
+                  )
+
+                  prefix.with_suffix(".json").write_text(
+                      process.stdout,
+                      encoding="utf-8"
+                  )
+
+                  if process.returncode != 0:
+                      raise RuntimeError(
+                          f"Valhalla exit code: {process.returncode}"
+                      )
+
+                  response = json.loads(process.stdout)
+
+                  if "error" in response:
+                      raise RuntimeError(response["error"])
+
+                  trip = response["trip"]
+
+                  if trip.get("status") != 0:
+                      raise RuntimeError("Invalid trip status")
+
+                  summary = trip["summary"]
+
+                  distance = float(summary["length"])
+                  duration = float(summary["time"])
+
+                  if not math.isfinite(distance) or distance <= 0:
+                      raise RuntimeError("Invalid route distance")
+
+                  if not math.isfinite(duration) or duration <= 0:
+                      raise RuntimeError("Invalid route duration")
+
+                  if trip.get("units") != "kilometers":
+                      raise RuntimeError("Unexpected route units")
+
+                  legs = trip.get("legs", [])
+
+                  if not legs:
+                      raise RuntimeError("Missing route legs")
+
+                  maneuvers = 0
+
+                  for leg in legs:
+                      shape = leg.get("shape")
+
+                      if not isinstance(shape, str) or len(shape) < 4:
+                          raise RuntimeError("Missing route geometry")
+
+                      instructions = leg.get("maneuvers", [])
+
+                      if not instructions:
+                          raise RuntimeError("Missing maneuvers")
+
+                      if any(
+                          not item.get("instruction")
+                          for item in instructions
+                      ):
+                          raise RuntimeError(
+                              "Missing navigation instruction"
+                          )
+
+                      maneuvers += len(instructions)
+
+                  elapsed = time.monotonic() - started
+
+                  passed += 1
+
+                  print(
+                      f"PASS: {name} | "
+                      f"{distance:.2f} km | "
+                      f"{duration / 60:.2f} min | "
+                      f"{maneuvers} maneuvers | "
+                      f"execution {elapsed:.2f}s"
+                  )
+
+                  report.append(
+                      f"| {name} | PASS | "
+                      f"{distance:.2f} km | "
+                      f"{duration / 60:.2f} min |"
+                  )
+
+              except Exception as error:
+                  failed += 1
+
+                  print(f"FAIL: {name}: {error}")
+
+                  prefix.with_suffix(".error.txt").write_text(
+                      str(error),
+                      encoding="utf-8"
+                  )
+
+                  report.append(
+                      f"| {name} | FAIL | - | - |"
+                  )
+
+          report.extend([
+              "",
+              "## Verification summary",
+              "",
+              f"- Total routes: {len(tests)}",
+              f"- Passed routes: {passed}",
+              f"- Failed routes: {failed}",
+              "- Android compatibility: PENDING",
+              "- Administrative data: PENDING",
+              "- Timezone data: PENDING",
+              "- Release: NOT PUBLISHED",
+              "",
+              "## Final status",
+              "",
+              (
+                  "OFFLINE ROUTING SAMPLE TESTS PASSED"
+                  if failed == 0
+                  else "OFFLINE ROUTING TEST FAILED"
+              ),
+              "",
+              "Sample routing tests do not certify "
+              "all Iraq roads or Android compatibility."
+          ])
+
+          output = "\n".join(report) + "\n"
+
+          (results / "routing-report.md").write_text(
+              output,
+              encoding="utf-8"
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write(output)
+
+          print(output)
+
+          if failed:
+              raise SystemExit(1)
+
+          PY
+
+      - name: Upload routing test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-routing-test-results
+          path: ${{ runner.temp }}/delini-routing/results/
+          retention-days: 7
+          if-no-files-found: warn
