@@ -1,0 +1,95 @@
+# Delini: Inspect the graph produced by the successful Iraq build.
+# Read-only, manual and never publishes a release or changes the Android app.
+name: Delini Iraq Graph - Inspect Existing Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Download graph from successful run (no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          run-id: 46229180137
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/delini-inspect
+
+      - name: Validate full graph and summarize
+        shell: bash
+        env:
+          GRAPH_SHA256: dd838ff747d8aed3b73c3b72abf85bab0470c084eb32bc6efe2e3e91c68aae2b
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/delini-inspect"
+          test -s iraq-valhalla-UNVERIFIED.tar
+          printf '%s  %s\n' "$GRAPH_SHA256" iraq-valhalla-UNVERIFIED.tar | sha256sum --check --status
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import hashlib, os, tarfile
+
+          graph = Path(os.environ['RUNNER_TEMP']) / 'delini-inspect' / 'iraq-valhalla-UNVERIFIED.tar'
+          seen = set()
+          levels = Counter()
+          tiles = 0
+          total = 0
+          with tarfile.open(graph, 'r:') as archive:
+              for member in archive:
+                  if member.isdir():
+                      continue
+                  if not member.isfile():
+                      raise SystemExit(f'Unexpected non-regular TAR entry: {member.name}')
+                  if member.name.startswith('/') or '..' in Path(member.name).parts:
+                      raise SystemExit(f'Unsafe TAR path: {member.name}')
+                  if member.name in seen:
+                      raise SystemExit(f'Duplicate TAR entry: {member.name}')
+                  seen.add(member.name)
+                  if not member.name.endswith('.gph'):
+                      raise SystemExit(f'Unexpected file in Valhalla graph: {member.name}')
+                  if member.size < 272:
+                      raise SystemExit(f'Tile too small: {member.name} ({member.size})')
+                  tiles += 1
+                  total += member.size
+                  parts = Path(member.name).parts
+                  level = parts[0] if parts else '(unknown)'
+                  levels[level] += 1
+          if tiles != 767:
+              raise SystemExit(f'Graph tile count changed: {tiles} (expected 767)')
+          digest = hashlib.sha256(graph.read_bytes()).hexdigest()
+          if digest != os.environ['GRAPH_SHA256']:
+              raise SystemExit('SHA-256 mismatch')
+          report = Path(os.environ['RUNNER_TEMP']) / 'delini-inspect' / 'inspection.md'
+          report.write_text(
+              '# Delini Iraq graph — archive inspection\n\n'
+              f'- Source: GitHub Actions run 46229180137\n'
+              f'- Archive bytes: {graph.stat().st_size:,}\n'
+              f'- SHA-256: `{digest}`\n'
+              f'- Verified graph tiles: {tiles}\n'
+              f'- Total graph tile payload bytes: {total:,}\n'
+              f'- Tile path prefix counts: {dict(sorted(levels.items()))}\n\n'
+              '**Limitations:** Archive integrity does NOT prove that routing queries work, '
+              'that administrative/timezone information is correct, or that the Android '
+              'Valhalla Mobile runtime is compatible. No release was published.\n',
+              encoding='utf-8'
+          )
+          print(report.read_text(encoding='utf-8'))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write(report.read_text(encoding='utf-8'))
+          PY
+
+      - name: Upload SMALL inspection report only
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-inspection-report
+          path: ${{ runner.temp }}/delini-inspect/inspection.md
+          retention-days: 7
+          if-no-files-found: error
