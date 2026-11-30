@@ -1,0 +1,149 @@
+name: Delini Iraq Search - Build candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delini-iraq-search-build
+  cancel-in-progress: false
+jobs:
+  search:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Prepare builder
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned OSM reader
+        run: |
+          python -m pip install --only-binary=:all: osmium==4.2.0
+      - name: Fetch and verify Iraq extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/delini-search"
+          cd "$RUNNER_TEMP/delini-search"
+          base=https://download.geofabrik.de/asia/iraq-latest.osm.pbf
+          curl --fail --silent --show-error --retry 3 --max-time 600 -o before.md5 "$base.md5"
+          curl --fail --silent --show-error --retry 3 --max-time 600 -o iraq-latest.osm.pbf "$base"
+          curl --fail --silent --show-error --retry 3 --max-time 600 -o after.md5 "$base.md5"
+          cmp before.md5 after.md5
+          md5sum -c before.md5
+          sha256sum iraq-latest.osm.pbf
+      - name: Build and verify SQLite candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/delini-search"
+          mkdir -p candidate
+          cat > build_iraq_search.py <<'PY'
+          #!/usr/bin/env python3
+          """Build a Delini v1 Iraq search candidate from real OSM named nodes.
+          No fabricated names, coordinates or addresses; ways/relations are not yet indexed.
+          """
+          import argparse
+          import hashlib
+          import json
+          import math
+          import sqlite3
+          from pathlib import Path
+          from collections import Counter
+          import unicodedata
+
+          def normalize(text):
+              return ''.join(c for c in unicodedata.normalize('NFD', text) if not unicodedata.category(c).startswith('M')).replace('ـ','').replace('ى','ي').lower().strip()
+
+          SOURCE = 'https://download.geofabrik.de/asia/iraq-latest.osm.pbf'
+          LICENSE = 'https://www.openstreetmap.org/copyright'
+          MAX_BYTES = 512 * 1024**2
+          AMENITIES = {'fuel', 'hospital', 'pharmacy', 'restaurant', 'cafe', 'parking', 'atm', 'bank', 'toilets', 'police', 'charging_station'}
+
+          def point_row(osm_id, tags, lat, lon):
+              name = next((tags.get(k, '').strip() for k in ('name:ar', 'name', 'name:en') if tags.get(k, '').strip()), '')
+              if not name or not normalize(name) or not all(math.isfinite(x) for x in (lat, lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                  return None
+              if tags.get('disused') == 'yes' or tags.get('abandoned') == 'yes' or tags.get('access') == 'private':
+                  return None
+              category = tags.get('amenity', '')
+              if category not in AMENITIES:
+                  category = 'hotel' if tags.get('tourism') == 'hotel' else 'supermarket' if tags.get('shop') == 'supermarket' else ''
+              # Include named settlements, address nodes and POIs; exclude arbitrary named geometry.
+              if not category and not any(tags.get(k) for k in ('place','addr:street','addr:place','shop','tourism','amenity','office','historic','leisure','healthcare')):
+                  return None
+              address = ', '.join(dict.fromkeys(v for k in ('addr:housenumber','addr:street','addr:place','addr:city','addr:district') if (v := tags.get(k, '').strip())))
+              return (f'node:{osm_id}', name, address, lat, lon, category, normalize(name))
+
+
+          def build_rows(rows, target, source_sha, release=1):
+              if not isinstance(release, int) or release <= 0: raise ValueError("Invalid release")
+              target = Path(target)
+              temp = target.with_suffix('.part')
+              if target.exists() or temp.exists(): raise FileExistsError(target)
+              counts = Counter()
+              try:
+                  db = sqlite3.connect(temp)
+                  try:
+                      with db:
+                          db.executescript('''PRAGMA user_version=1;
+                          CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                          CREATE TABLE places(id TEXT PRIMARY KEY,name TEXT NOT NULL,address TEXT NOT NULL,lat REAL NOT NULL CHECK(lat BETWEEN -90 AND 90),lon REAL NOT NULL CHECK(lon BETWEEN -180 AND 180),category TEXT NOT NULL,normalized_name TEXT NOT NULL);
+                          CREATE INDEX places_name ON places(normalized_name COLLATE NOCASE);
+                          CREATE INDEX places_category_location ON places(category,lat,lon);''')
+                          db.executemany('INSERT INTO metadata VALUES (?,?)', {'format':'daleni-search-v1','region_id':'iq','name_ar':'العراق','name_en':'Iraq','source':SOURCE,'source_sha256':source_sha,'license':LICENSE,'coverage':'named-osm-nodes-only','release':str(release)}.items())
+                          for row in rows:
+                              if row is None: continue
+                              db.execute('INSERT INTO places VALUES (?,?,?,?,?,?,?)', row)
+                              counts[row[5] or 'other'] += 1
+                          if not counts: raise ValueError('No eligible OSM nodes')
+                      if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]: raise ValueError('SQLite integrity failed')
+                  finally:
+                      db.close()
+                  if temp.stat().st_size > MAX_BYTES: raise ValueError('Search package exceeds current Android import ceiling')
+                  temp.rename(target)
+                  return dict(counts)
+              except BaseException:
+                  temp.unlink(missing_ok=True)
+                  raise
+
+
+          def build_pbf(source, target, release):
+              import osmium
+              with open(source,'rb') as f: source_sha = hashlib.file_digest(f,'sha256').hexdigest()
+              # Stream eligible rows through a spool, avoiding accumulation of the national extract in RAM.
+              import tempfile
+              with tempfile.TemporaryFile(mode='w+t',encoding='utf-8') as spool:
+                  class Handler(osmium.SimpleHandler):
+                      def node(self, n):
+                          if not n.location.valid(): return
+                          row = point_row(n.id, dict(n.tags), n.location.lat, n.location.lon)
+                          if row: spool.write(json.dumps(row, ensure_ascii=False)+'\n')
+                  Handler().apply_file(str(source))
+                  spool.seek(0)
+                  counts = build_rows((json.loads(line) for line in spool), target, source_sha, release)
+              with open(target,'rb') as f: digest = hashlib.file_digest(f,'sha256').hexdigest()
+              return {'schema':1,'release':release,'region':'iq','format':'daleni-search-v1','source':SOURCE,'source_sha256':source_sha,'license':LICENSE,'coverage':'named-osm-nodes-only','places':sum(counts.values()),'categories':counts,'bytes':Path(target).stat().st_size,'sha256':digest,'android_verified':False}
+
+          if __name__ == '__main__':
+              p=argparse.ArgumentParser(description=__doc__);p.add_argument('pbf');p.add_argument('sqlite');p.add_argument('report');p.add_argument('--release',required=True,type=int);a=p.parse_args()
+              report=build_pbf(a.pbf,a.sqlite,a.release)
+              Path(a.report).write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+              print(json.dumps(report,ensure_ascii=False,indent=2))
+          PY
+          python build_iraq_search.py iraq-latest.osm.pbf candidate/iraq-search.sqlite candidate/provenance.json --release "$GITHUB_RUN_ID"
+          printf 'OpenStreetMap contributors; ODbL 1.0: https://www.openstreetmap.org/copyright\nSource: https://download.geofabrik.de/asia/iraq.html\nNamed OSM nodes only; not complete national address coverage. Android acceptance pending.\n' > candidate/NOTICE.txt
+          cd candidate
+          sha256sum iraq-search.sqlite > SHA256SUMS
+          {
+            echo '## Iraq search candidate (not published)'
+            echo '```json'
+            cat provenance.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload candidate for validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-search-UNVERIFIED
+          path: ${{ runner.temp }}/delini-search/candidate/
+          retention-days: 90
+          if-no-files-found: error
