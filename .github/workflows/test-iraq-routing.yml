@@ -14,14 +14,13 @@ jobs:
 
     env:
       VALHALLA_IMAGE: ghcr.io/gis-ops/docker-valhalla/valhalla:3.5.1@sha256:e92260fff510e757210f13e5851e429b1fa46e98260f5f1d9095d33b1df41dcf
-      GRAPH_SHA256: dd838ff747d8aed3b73c3b72abf85bab0470c084eb32bc6efe2e3e91c68aae2b
-
+      GRAPH_SHA256: cf879643ba319ea9ede79c2ba863d9781b287333c8f451c1cafe1f72fb82d4f9
     steps:
       - name: Download verified Iraq archive
         uses: actions/download-artifact@v4
         with:
           name: delini-iraq-graph-UNVERIFIED
-          run-id: 46229180137
+          run-id: 46406575276
           github-token: ${{ github.token }}
           repository: 11max1/delini-road-data
           path: ${{ runner.temp }}/delini-routing
