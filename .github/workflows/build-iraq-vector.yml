@@ -22,7 +22,18 @@ jobs:
           python-version: '3.12'
       - name: Install archive readers
         run: |
-          python -m pip install --only-binary=:all: pmtiles==3.4.1 mapbox-vector-tile==2.2.0
+          python -m pip install --only-binary=:all: pmtiles==3.5.0 mapbox-vector-tile==2.2.0
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+          from pmtiles.reader import Reader
+          import mapbox_vector_tile
+          assert version('pmtiles') == '3.5.0'
+          assert version('mapbox-vector-tile') == '2.2.0'
+          assert callable(Reader.get) and callable(Reader.metadata)
+          assert callable(mapbox_vector_tile.decode)
+          print('Archive reader imports and API checks passed')
+          PY
       - name: Fetch and verify Iraq extract
         shell: bash
         run: |
