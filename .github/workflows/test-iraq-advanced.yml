@@ -1,0 +1,699 @@
+
+name: Delini Iraq Graph - Advanced Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  advanced-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    env:
+      SOURCE_RUN: "46406575276"
+      GRAPH_SHA256: cf879643ba319ea9ede79c2ba863d9781b287333c8f451c1cafe1f72fb82d4f9
+      VALHALLA_IMAGE: ghcr.io/gis-ops/docker-valhalla/valhalla:3.5.1@sha256:e92260fff510e757210f13e5851e429b1fa46e98260f5f1d9095d33b1df41dcf
+
+    steps:
+      - name: Download Iraq graph
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/delini-advanced
+
+      - name: Verify archive and prepare runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/delini-advanced"
+
+          test -s iraq-valhalla-UNVERIFIED.tar
+
+          printf '%s  %s\n' \
+            "$GRAPH_SHA256" \
+            iraq-valhalla-UNVERIFIED.tar \
+            | sha256sum --check
+
+          mkdir -p empty-tiles results
+
+          docker pull "$VALHALLA_IMAGE"
+
+          docker run --rm \
+            --network none \
+            --entrypoint valhalla_build_config \
+            "$VALHALLA_IMAGE" \
+            > valhalla.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("valhalla.json")
+          config = json.loads(path.read_text())
+
+          config["mjolnir"]["tile_extract"] = (
+              "/graph/iraq-valhalla-UNVERIFIED.tar"
+          )
+
+          config["mjolnir"]["tile_dir"] = (
+              "/graph/empty-tiles"
+          )
+
+          for key in (
+              "tile_url",
+              "tile_url_gz",
+              "tile_url_user_pw"
+          ):
+              config["mjolnir"].pop(key, None)
+
+          path.write_text(
+              json.dumps(config, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Offline runtime configuration ready")
+          PY
+
+      - name: Run advanced offline validation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/delini-advanced"
+
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          results = root / "results"
+          image = os.environ["VALHALLA_IMAGE"]
+
+          report = [
+              "# Delini Iraq Advanced Validation",
+              "",
+              f"- Source run: {os.environ['SOURCE_RUN']}",
+              f"- SHA-256: {os.environ['GRAPH_SHA256']}",
+              "- Runtime: Valhalla 3.5.1",
+              "- Routing network: disabled",
+              "- Graph rebuild: NO",
+              "",
+              "| Test | Status | Details |",
+              "|---|---|---|"
+          ]
+
+          counts = {
+              "PASS": 0,
+              "FAIL": 0,
+              "LIMITATION": 0,
+          }
+
+          def record(name, status, details):
+              counts[status] += 1
+
+              details = str(details)
+              details = details.replace("|", "/")
+              details = details.replace("\n", " ")
+
+              report.append(
+                  f"| {name} | {status} | {details} |"
+              )
+
+              print(
+                  f"{status}: {name}: {details}",
+                  flush=True
+              )
+
+          def query(name, action, request):
+
+              prefix = results / name
+
+              prefix.with_suffix(".request.json").write_text(
+                  json.dumps(
+                      request,
+                      ensure_ascii=False,
+                      indent=2
+                  ),
+                  encoding="utf-8"
+              )
+
+              command = [
+                  "docker", "run", "--rm",
+                  "--network", "none",
+                  "--mount",
+                  f"type=bind,source={root},target=/graph,readonly",
+                  "--entrypoint", "valhalla_service",
+                  image,
+                  "/graph/valhalla.json",
+                  action,
+                  json.dumps(request)
+              ]
+
+              process = subprocess.run(
+                  command,
+                  capture_output=True,
+                  text=True,
+                  timeout=90
+              )
+
+              prefix.with_suffix(".log").write_text(
+                  process.stderr,
+                  encoding="utf-8"
+              )
+
+              prefix.with_suffix(".json").write_text(
+                  process.stdout,
+                  encoding="utf-8"
+              )
+
+              if process.returncode != 0:
+                  raise RuntimeError(
+                      f"Runtime exit code: {process.returncode}"
+                  )
+
+              response = json.loads(process.stdout)
+
+              if "error" in response:
+                  raise RuntimeError(response["error"])
+
+              return response
+
+          def make_route(start, end, **options):
+
+              request = {
+                  "locations": [
+                      {
+                          "lat": start[0],
+                          "lon": start[1],
+                          "type": "break"
+                      },
+                      {
+                          "lat": end[0],
+                          "lon": end[1],
+                          "type": "break"
+                      }
+                  ],
+                  "costing": "auto",
+                  "units": "kilometers",
+                  "language": "en-US"
+              }
+
+              request.update(options)
+
+              return request
+
+          def validate_trip(trip):
+
+              if trip.get("status") != 0:
+                  raise RuntimeError("Invalid trip status")
+
+              summary = trip["summary"]
+
+              distance = float(summary["length"])
+              duration = float(summary["time"])
+
+              if not math.isfinite(distance) or distance <= 0:
+                  raise RuntimeError("Invalid distance")
+
+              if not math.isfinite(duration) or duration <= 0:
+                  raise RuntimeError("Invalid duration")
+
+              if not trip.get("legs"):
+                  raise RuntimeError("Missing route legs")
+
+              shapes = []
+
+              for leg in trip["legs"]:
+
+                  shape = leg.get("shape")
+
+                  if not isinstance(shape, str) or len(shape) < 4:
+                      raise RuntimeError("Invalid route shape")
+
+                  if not leg.get("maneuvers"):
+                      raise RuntimeError("Missing maneuvers")
+
+                  shapes.append(shape)
+
+              return tuple(shapes)
+
+          cities = {
+              "Nasiriyah": (
+                  (31.0579, 46.2575),
+                  (31.0435, 46.2725)
+              ),
+              "Baghdad": (
+                  (33.3152, 44.3661),
+                  (33.3380, 44.4010)
+              ),
+              "Basra": (
+                  (30.5085, 47.7804),
+                  (30.5255, 47.8110)
+              ),
+              "Erbil": (
+                  (36.1911, 44.0092),
+                  (36.2050, 44.0250)
+              ),
+              "Najaf": (
+                  (32.0003, 44.3359),
+                  (32.0250, 44.3500)
+              ),
+              "Mosul": (
+                  (36.3350, 43.1189),
+                  (36.3500, 43.1350)
+              )
+          }
+
+          # Administrative and timezone validation
+
+          for city, (start, end) in cities.items():
+
+              try:
+                  response = query(
+                      f"{city}-metadata-route",
+                      "route",
+                      make_route(start, end)
+                  )
+
+                  trip = response["trip"]
+                  shapes = validate_trip(trip)
+
+                  trace = query(
+                      f"{city}-trace-attributes",
+                      "trace_attributes",
+                      {
+                          "encoded_polyline": shapes[0],
+                          "shape_match": "edge_walk",
+                          "costing": "auto",
+                          "filters": {
+                              "action": "include",
+                              "attributes": [
+                                  "admin.country_code",
+                                  "admin.country_text",
+                                  "admin.state_code",
+                                  "admin.state_text",
+                                  "node.admin_index",
+                                  "node.time_zone"
+                              ]
+                          }
+                      }
+                  )
+
+                  admins = trace.get("admins", [])
+                  edges = trace.get("edges", [])
+
+                  nodes = [
+                      edge["end_node"]
+                      for edge in edges
+                      if isinstance(
+                          edge.get("end_node"), dict
+                      )
+                  ]
+
+                  countries = set()
+                  states = set()
+                  zones = set()
+                  missing_admin = 0
+                  missing_zone = 0
+
+                  for node in nodes:
+
+                      index = node.get("admin_index")
+
+                      if (
+                          isinstance(index, int)
+                          and 0 <= index < len(admins)
+                      ):
+                          admin = admins[index]
+
+                          code = admin.get("country_code")
+
+                          if code:
+                              countries.add(code)
+                          else:
+                              missing_admin += 1
+
+                          state = admin.get("state_text")
+
+                          if state:
+                              states.add(state)
+                      else:
+                          missing_admin += 1
+
+                      zone = node.get("time_zone")
+
+                      if zone:
+                          zones.add(zone)
+                      else:
+                          missing_zone += 1
+
+                  if (
+                      nodes
+                      and countries == {"IQ"}
+                      and missing_admin == 0
+                  ):
+                      record(
+                          f"{city} country metadata",
+                          "PASS",
+                          f"Countries: {sorted(countries)}"
+                      )
+                  else:
+                      record(
+                          f"{city} country metadata",
+                          "FAIL",
+                          f"Countries: {sorted(countries)}; "
+                          f"missing: {missing_admin}; "
+                          f"nodes: {len(nodes)}"
+                      )
+
+                  record(
+                      f"{city} province metadata",
+                      "PASS" if states else "LIMITATION",
+                      f"Observed names: {sorted(states)}; "
+                      "exact boundary validation pending"
+                  )
+
+                  if (
+                      nodes
+                      and zones == {"Asia/Baghdad"}
+                      and missing_zone == 0
+                  ):
+                      record(
+                          f"{city} timezone metadata",
+                          "PASS",
+                          "Asia/Baghdad"
+                      )
+                  else:
+                      record(
+                          f"{city} timezone metadata",
+                          "FAIL",
+                          f"Zones: {sorted(zones)}; "
+                          f"missing: {missing_zone}"
+                      )
+
+              except Exception as error:
+                  record(
+                      f"{city} metadata",
+                      "FAIL",
+                      error
+                  )
+
+          # Time-dependent route validation
+
+          for city in ("Nasiriyah", "Baghdad", "Erbil"):
+
+              for season, date in (
+                  ("winter", "2026-01-15T12:00"),
+                  ("summer", "2026-07-15T12:00")
+              ):
+
+                  try:
+                      start, end = cities[city]
+
+                      response = query(
+                          f"{city}-{season}-timezone",
+                          "route",
+                          make_route(
+                              start,
+                              end,
+                              date_time={
+                                  "type": 1,
+                                  "value": date
+                              }
+                          )
+                      )
+
+                      trip = response["trip"]
+                      validate_trip(trip)
+
+                      locations = trip.get(
+                          "locations", []
+                      )
+
+                      offsets = [
+                          x.get("time_zone_offset")
+                          for x in locations
+                      ]
+
+                      zone_names = [
+                          x.get("time_zone_name")
+                          for x in locations
+                      ]
+
+                      offset_ok = (
+                          bool(locations)
+                          and all(
+                              value in (
+                                  "+03:00",
+                                  "+0300"
+                              )
+                              for value in offsets
+                          )
+                      )
+
+                      zone_ok = (
+                          bool(locations)
+                          and all(
+                              value == "Asia/Baghdad"
+                              for value in zone_names
+                          )
+                      )
+
+                      record(
+                          f"{city} {season} UTC offset",
+                          "PASS"
+                          if offset_ok and zone_ok
+                          else "FAIL",
+                          f"Offsets: {offsets}; "
+                          f"zones: {zone_names}"
+                      )
+
+                  except Exception as error:
+                      record(
+                          f"{city} {season} UTC offset",
+                          "FAIL",
+                          error
+                      )
+
+          # Real alternative routes
+
+          alternative_count = 0
+
+          alternative_tests = [
+              (
+                  "Nasiriyah urban",
+                  *cities["Nasiriyah"]
+              ),
+              (
+                  "Baghdad urban",
+                  *cities["Baghdad"]
+              ),
+              (
+                  "Basra urban",
+                  *cities["Basra"]
+              ),
+              (
+                  "Nasiriyah to Basra",
+                  cities["Nasiriyah"][0],
+                  cities["Basra"][0]
+              ),
+              (
+                  "Baghdad to Najaf",
+                  cities["Baghdad"][0],
+                  cities["Najaf"][0]
+              )
+          ]
+
+          for number, (name, start, end) in enumerate(
+              alternative_tests, 1
+          ):
+
+              try:
+                  response = query(
+                      f"alternates-{number}",
+                      "route",
+                      make_route(
+                          start,
+                          end,
+                          alternates=2
+                      )
+                  )
+
+                  main_shape = validate_trip(
+                      response["trip"]
+                  )
+
+                  seen_shapes = {main_shape}
+                  alternatives = response.get(
+                      "alternates", []
+                  )
+
+                  for alternate in alternatives:
+
+                      trip = alternate["trip"]
+                      shape = validate_trip(trip)
+
+                      if shape in seen_shapes:
+                          raise RuntimeError(
+                              "Duplicate alternative route"
+                          )
+
+                      seen_shapes.add(shape)
+
+                  if alternatives:
+                      alternative_count += len(alternatives)
+
+                      record(
+                          f"{name} alternatives",
+                          "PASS",
+                          f"{len(alternatives)} distinct "
+                          "encoded alternative routes"
+                      )
+                  else:
+                      record(
+                          f"{name} alternatives",
+                          "LIMITATION",
+                          "No suitable alternative returned"
+                      )
+
+              except Exception as error:
+                  record(
+                      f"{name} alternatives",
+                      "FAIL",
+                      error
+                  )
+
+          # Arabic language support
+
+          for language in ("ar", "ar-IQ", "ar-SA"):
+
+              try:
+                  start, end = cities["Nasiriyah"]
+
+                  response = query(
+                      f"language-{language}",
+                      "route",
+                      make_route(
+                          start,
+                          end,
+                          language=language
+                      )
+                  )
+
+                  trip = response["trip"]
+                  validate_trip(trip)
+
+                  actual_language = trip.get(
+                      "language", ""
+                  )
+
+                  instructions = [
+                      maneuver.get("instruction", "")
+                      for leg in trip["legs"]
+                      for maneuver in leg["maneuvers"]
+                  ]
+
+                  arabic_instructions = [
+                      text for text in instructions
+                      if re.search(
+                          r"[\u0600-\u06FF]",
+                          text
+                      )
+                  ]
+
+                  native_arabic = (
+                      actual_language.split("-")[0] == "ar"
+                      and bool(instructions)
+                      and len(arabic_instructions)
+                      == len(instructions)
+                  )
+
+                  record(
+                      f"Arabic language {language}",
+                      "PASS"
+                      if native_arabic
+                      else "LIMITATION",
+                      f"Returned language: {actual_language}; "
+                      f"Arabic text: "
+                      f"{len(arabic_instructions)}/"
+                      f"{len(instructions)}"
+                  )
+
+              except Exception as error:
+                  record(
+                      f"Arabic language {language}",
+                      "FAIL",
+                      error
+                  )
+
+          # Final verification report
+
+          report.extend([
+              "",
+              "## Summary",
+              "",
+              f"- Passed checks: {counts['PASS']}",
+              f"- Failed checks: {counts['FAIL']}",
+              f"- Limitations: {counts['LIMITATION']}",
+              f"- Alternative routes: {alternative_count}",
+              "- Android compatibility: PENDING",
+              "- Full province boundary verification: PENDING",
+              "- Arabic voice quality: PENDING",
+              "- Release: NOT PUBLISHED",
+              "",
+              "## Final status",
+              "",
+              (
+                  "ADVANCED VALIDATION FAILED"
+                  if counts["FAIL"]
+                  else (
+                      "ADVANCED VALIDATION COMPLETED WITH LIMITATIONS"
+                      if counts["LIMITATION"]
+                      else "ADVANCED SAMPLE VALIDATION PASSED"
+                  )
+              ),
+              "",
+              "Sample checks do not certify the entire graph."
+          ])
+
+          output = "\n".join(report) + "\n"
+
+          (results / "advanced-report.md").write_text(
+              output,
+              encoding="utf-8"
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write(output)
+
+          print(output)
+
+          if counts["FAIL"]:
+              raise SystemExit(1)
+
+          PY
+
+      - name: Upload advanced validation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-advanced-validation
+          path: ${{ runner.temp }}/delini-advanced/results/
+          retention-days: 90
+          if-no-files-found: warn
