@@ -1,0 +1,129 @@
+name: Delini Iraq - Publish Android QA data only
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_public_qa:
+        description: 'Public pre-release only; Android acceptance pending. I confirm ODbL/OFL redistribution and source-access obligations are met.'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: delini-iraq-qa-20261130-r1
+  cancel-in-progress: false
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: 11max1/delini-road-data
+      TAG: iraq-qa-20261130-r1
+    steps:
+      - name: Require authorization and successful upstream runs
+        env:
+          CONFIRMED: ${{ inputs.confirm_public_qa }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$GH_REPO"
+          test "$CONFIRMED" = true
+          for run in 46406575276 46408132805 46408379067 46410054969 46422384251 46441882489 46457658429; do
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .conclusion)" = success
+          done
+          # Never overwrite an existing release, including a draft from an interrupted upload.
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'QA tag already exists. Inspect it before any recovery; do not overwrite assets.' >&2; exit 1
+          fi
+      - name: Download routing candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-graph-UNVERIFIED
+          run-id: 46406575276
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/iraq-qa/graph
+      - name: Download search candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-search-UNVERIFIED
+          run-id: 46422384251
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/iraq-qa/search
+      - name: Download map and glyph candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-vector-pack-UNVERIFIED
+          run-id: 46457658429
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/iraq-qa/vector
+      - name: Check exact bytes and provenance, then stage assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/iraq-qa"
+          mkdir assets
+          python3 - <<'PY'
+          import hashlib, json, shutil, sqlite3
+          from pathlib import Path
+          osm = 'f5d4d063518ecd3876446fe41d4e16d76b75cdffa65ecc19ce0ff7377393f7f7'
+          pins = [
+              ('graph/iraq-valhalla-UNVERIFIED.tar','iraq-valhalla.tar',272527360,'cf879643ba319ea9ede79c2ba863d9781b287333c8f451c1cafe1f72fb82d4f9'),
+              ('search/iraq-search.sqlite','iraq-search.sqlite',29466624,'8ab976d15776285746bbe7a72ee49d3555cfaaa4336b486adb8c9aa1e571f48f'),
+              ('vector/iraq-vector-pack.zip','iraq-vector-pack.zip',170866403,'daa66dd08f57c3b186fa0a0b3749d340a9a69f53ca3bde3a51dcf9c2569a5fc8'),
+          ]
+          sums = []
+          for source, name, size, digest in pins:
+              p = Path(source)
+              if p.stat().st_size != size: raise SystemExit(f'Wrong size: {name}')
+              with p.open('rb') as f:
+                  if hashlib.file_digest(f, 'sha256').hexdigest() != digest: raise SystemExit(f'Wrong SHA-256: {name}')
+              shutil.copyfile(p, Path('assets') / name)
+              sums.append(f'{digest}  {name}')
+          for kind, run, pin in [('search',46422384251,pins[1]),('vector',46457658429,pins[2])]:
+              p = Path(kind)/'provenance.json'
+              meta = json.loads(p.read_text())
+              if (meta['source_sha256'], meta['release'], meta['bytes'], meta['sha256']) != (osm,run,pin[2],pin[3]): raise SystemExit('Provenance mismatch')
+              shutil.copyfile(p,Path('assets')/f'{kind}-provenance.json')
+          with sqlite3.connect('file:assets/iraq-search.sqlite?mode=ro&immutable=1', uri=True) as db:
+              if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]: raise SystemExit('SQLite integrity failure')
+              if db.execute('SELECT COUNT(*) FROM places').fetchone()[0]!=135002: raise SystemExit('Search count mismatch')
+          Path('assets/SHA256SUMS').write_text('\n'.join(sums)+'\n')
+          print('Exact three QA assets verified; Android acceptance still pending.')
+          PY
+          (cd assets && sha256sum -c SHA256SUMS)
+          cat > notes.md <<'EOF'
+          **Android QA only — NOT production accepted.** No executable code or credentials.
+          Three immutable byte-pinned test assets for Delini Debug V11.0.
+          OpenStreetMap contributors, ODbL 1.0: https://www.openstreetmap.org/copyright
+          Source: https://download.geofabrik.de/asia/iraq.html
+          Exact source PBF SHA-256: f5d4d063518ecd3876446fe41d4e16d76b75cdffa65ecc19ce0ff7377393f7f7
+          Builds: https://github.com/11max1/delini-road-data/actions/runs/46406575276 ; https://github.com/11max1/delini-road-data/actions/runs/46422384251 ; https://github.com/11max1/delini-road-data/actions/runs/46441882489 ; https://github.com/11max1/delini-road-data/actions/runs/46457658429
+          Glyphs: Noto Sans, SIL OFL, from https://github.com/protomaps/basemaps-assets/tree/028c18f713baecad011301ff7a69acc39bcc2ae7 ; notice/license included inside map pack.
+          Search: named OSM nodes only. Linux routing samples passed; Android rendering, search and navigation not yet accepted. No native Arabic Valhalla instructions claimed.
+          Publisher must ensure ODbL source-access and attribution obligations are fulfilled, including access to the corresponding derivative database or required alteration information. Do not overwrite assets; use a new release for changes.
+          EOF
+          cp search/NOTICE.txt assets/search-NOTICE.txt
+      - name: Upload draft and publish only as QA prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/iraq-qa"
+          gh release create "$TAG" assets/* --repo "$GH_REPO" --target main --draft --prerelease --title 'Delini Iraq Android QA r1 (not production)' --notes-file notes.md
+          gh release view "$TAG" --repo "$GH_REPO" --json assets,isDraft,isPrerelease > draft.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          r=json.loads(Path('draft.json').read_text())
+          assert r['isDraft'] and r['isPrerelease']
+          expected={p.name:p.stat().st_size for p in Path('assets').iterdir()}
+          actual={a['name']:a['size'] for a in r['assets']}
+          if actual!=expected: raise SystemExit('Release asset mismatch; leave draft unpublished')
+          PY
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
+          gh release view "$TAG" --repo "$GH_REPO" --json url,isDraft,isPrerelease,assets
+          echo 'Android QA prerelease published, production remains disabled.' >> "$GITHUB_STEP_SUMMARY"
