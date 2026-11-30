@@ -1,0 +1,222 @@
+name: Delini Iraq Vector - Package local glyphs
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: delini-iraq-vector-pack
+  cancel-in-progress: false
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Prepare Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download existing validated vector candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-vector-UNVERIFIED
+          run-id: 46441882489
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/delini-vector-pack/input
+      - name: Fetch pinned licensed glyph sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/delini-vector-pack"
+          git init fonts-repo
+          git -C fonts-repo remote add origin https://github.com/protomaps/basemaps-assets.git
+          git -C fonts-repo -c protocol.version=2 fetch --depth=1 origin 028c18f713baecad011301ff7a69acc39bcc2ae7
+          git -C fonts-repo checkout --detach FETCH_HEAD
+          test "$(git -C fonts-repo rev-parse HEAD)" = 028c18f713baecad011301ff7a69acc39bcc2ae7
+      - name: Validate glyph bitmaps and assemble data-only pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/delini-vector-pack"
+          cat > validate_iraq_vector.py <<'PY_HEADER'
+          #!/usr/bin/env python3
+          """Validate an actual Planetiler PMTiles v3 candidate. Not Android acceptance."""
+          import argparse
+          import gzip
+          import hashlib
+          import json
+          import math
+          import re
+          import struct
+          from pathlib import Path
+
+          SOURCE = 'https://download.geofabrik.de/asia/iraq-latest.osm.pbf'
+          PREVIOUS_SOURCE_SHA = 'f5d4d063518ecd3876446fe41d4e16d76b75cdffa65ecc19ce0ff7377393f7f7'
+          CITIES = {'Nasiriyah': (31.0579,46.2575), 'Baghdad': (33.3152,44.3661),
+                    'Basra': (30.5085,47.7804), 'Erbil': (36.1911,44.0092),
+                    'Najaf': (32.0003,44.3359), 'Mosul': (36.3350,43.1189)}
+          REQUIRED_LAYERS = {'transportation', 'building', 'place', 'water', 'boundary', 'transportation_name'}
+
+          def sha256(path):
+              with Path(path).open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          def inspect_header(raw, size):
+              if len(raw) != 127 or raw[:8] != b'PMTiles\x03':
+                  raise ValueError('Not PMTiles v3')
+              values = struct.unpack_from('<11Q', raw, 8)
+              sections = [(values[i], values[i+1]) for i in range(0,8,2)]
+              if any(length and (offset < 127 or offset + length > size) for offset,length in sections):
+                  raise ValueError('Invalid archive section bounds')
+              if any(not sections[i][1] for i in (0,1,3)):
+                  raise ValueError('Empty required archive section')
+              if sum(sections[0]) > 16384:
+                  raise ValueError('Root directory exceeds initial 16KiB')
+              intervals = sorted((o,o+n) for o,n in sections if n)
+              if any(a[1] > b[0] for a,b in zip(intervals,intervals[1:])):
+                  raise ValueError('Overlapping sections')
+              if not 0 < values[10] <= values[9] <= values[8]:
+                  raise ValueError('Invalid tile counts')
+              if raw[97] != 2 or raw[98] not in (1,2) or raw[99] != 1:
+                  raise ValueError('Expected gzip directories and MVT tiles (plain or gzip)')
+              if not 0 <= raw[100] <= 8 or raw[101] != 14:
+                  raise ValueError('Unexpected zoom range')
+              bounds = tuple(x/1e7 for x in struct.unpack_from('<4i',raw,102))
+              w,s,e,n = bounds
+              if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+                  raise ValueError('Invalid bounds')
+              if not all(w <= lon <= e and s <= lat <= n for lat,lon in CITIES.values()):
+                  raise ValueError('City samples outside declared coverage')
+              return {'bounds':bounds, 'min_zoom':raw[100], 'max_zoom':raw[101],
+                      'tile_compression':raw[98], 'addressed_tiles':values[8],
+                      'tile_entries':values[9], 'tile_contents':values[10]}
+          PY_HEADER
+          cat > pack_iraq_vector.py <<'PY_PACK'
+          #!/usr/bin/env python3
+          """Data-only national display pack; no publication or Android acceptance claim."""
+          import argparse
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import zipfile
+
+          FONT_REF = '028c18f713baecad011301ff7a69acc39bcc2ae7'
+          FONT_SOURCE = 'https://github.com/protomaps/basemaps-assets'
+          FONT = 'Noto Sans Regular'
+          MAP_SHA = '73af6b7666265802b37ff51d4db595df48e5b49aaf3d5f76331a60ad2d2ec3bb'
+          MAP_BYTES = 164581055
+          SOURCE_SHA = 'f5d4d063518ecd3876446fe41d4e16d76b75cdffa65ecc19ce0ff7377393f7f7'
+          SOURCE_RUN = 46441882489
+          GLYPH_NAMES = [f'{n}-{n+255}.pbf' for n in range(0,65536,256)]
+          EXPECTED = {'iraq.pmtiles','OFL.txt','NOTICE.txt'} | {f'glyphs/{FONT}/{n}' for n in GLYPH_NAMES}
+          MAX = 1024**3
+          # Check actual SDF bitmaps, including common Arabic/Kurdish letters and shaped forms.
+          # Coverage beyond these samples and correct rendering remain Android QA.
+          REQUIRED_GLYPHS = set(map(ord, 'Az09ابتثجحخدذرزسشصضطظعغفقكلمنهويپچژگکەی')) | {0xFE8D,0xFE8E,0xFE91,0xFE92,0xFEF1,0xFEF2}
+
+          def sha(path):
+              with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+
+          def varint(data, i):
+              v=0
+              for shift in range(0,70,7):
+                  if i>=len(data):raise ValueError('Truncated protobuf varint')
+                  b=data[i];i+=1;v|=(b&127)<<shift
+                  if not b&128:return v,i
+              raise ValueError('Oversized protobuf varint')
+
+          def fields(data):
+              i=0
+              while i<len(data):
+                  tag,i=varint(data,i);number,kind=tag>>3,tag&7
+                  if not number:raise ValueError('Invalid protobuf field')
+                  if kind==0:v,i=varint(data,i)
+                  elif kind==2:
+                      n,i=varint(data,i)
+                      if n>len(data)-i:raise ValueError('Truncated protobuf bytes')
+                      v=data[i:i+n];i+=n
+                  elif kind in (1,5):
+                      n=8 if kind==1 else 4
+                      if n>len(data)-i:raise ValueError('Truncated protobuf fixed field')
+                      v=data[i:i+n];i+=n
+                  else:raise ValueError('Unsupported protobuf wire type')
+                  yield number,kind,v
+
+          def glyph_ids(raw, lower):
+              if not 0<len(raw)<=1024**2:raise ValueError('Invalid glyph block size')
+              stacks=[v for f,k,v in fields(raw) if (f,k)==(1,2)]
+              if len(stacks)!=1:raise ValueError('Expected one font stack')
+              fs=list(fields(stacks[0]));ids=set();seen=set()
+              for f,k,v in fs:
+                  if (f,k)!=(3,2):continue
+                  g={(f,k):v for f,k,v in fields(v)}
+                  code=g.get((1,0))
+                  if not isinstance(code,int) or not lower<=code<=lower+255 or code in seen:raise ValueError('Unexpected glyph id')
+                  seen.add(code)
+                  if g.get((2,2),b''):ids.add(code)
+              return ids
+
+          def validate_zip(path):
+              from validate_iraq_vector import inspect_header
+              with zipfile.ZipFile(path) as z:
+                  infos=z.infolist()
+                  if len(infos)!=len(EXPECTED) or {i.filename for i in infos}!=EXPECTED:raise ValueError('Unexpected ZIP entries')
+                  expanded=sum(i.file_size for i in infos)
+                  if not 0<expanded<=MAX or any(i.is_dir() or i.file_size<=0 or (i.filename!='iraq.pmtiles' and i.file_size>1024**2) for i in infos):raise ValueError('Invalid ZIP sizes')
+                  with z.open('iraq.pmtiles') as m:
+                      header=m.read(127);digest=hashlib.sha256(header);size=127
+                      inspect_header(header,z.getinfo('iraq.pmtiles').file_size)
+                      for chunk in iter(lambda:m.read(1024*1024),b''):digest.update(chunk);size+=len(chunk)
+                  ids=set()
+                  for lower,name in zip(range(0,65536,256),GLYPH_NAMES):ids.update(glyph_ids(z.read(f'glyphs/{FONT}/{name}'),lower))
+                  missing=REQUIRED_GLYPHS-ids
+                  if missing:raise ValueError('Missing glyph samples: '+','.join(hex(x) for x in sorted(missing)))
+                  if b'SIL OPEN FONT LICENSE' not in z.read('OFL.txt').upper():raise ValueError('Missing OFL license')
+                  if b'OpenStreetMap' not in z.read('NOTICE.txt'):raise ValueError('Missing OSM attribution')
+                  return {'map_bytes':size,'map_sha256':digest.hexdigest(),'expanded_bytes':expanded,'glyph_blocks':256,'glyph_samples':len(REQUIRED_GLYPHS)}
+
+          def build(map_path, provenance, font_repo, out, release):
+              map_path,provenance,font_repo,out=map(Path,(map_path,provenance,font_repo,out))
+              meta=json.loads(provenance.read_text())
+              if not (release>0 and meta.get('release')==SOURCE_RUN and meta.get('source_sha256')==SOURCE_SHA and meta.get('sha256')==MAP_SHA and meta.get('bytes')==MAP_BYTES and map_path.stat().st_size==MAP_BYTES and sha(map_path)==MAP_SHA):raise ValueError('Wrong national vector candidate')
+              font_dir=font_repo/'fonts'/FONT
+              out.mkdir(parents=True,exist_ok=True)
+              target=out/'iraq-vector-pack.zip';part=out/'iraq-vector-pack.part'
+              if target.exists() or part.exists():raise FileExistsError(target)
+              try:
+                  with zipfile.ZipFile(part,'w',compression=zipfile.ZIP_STORED) as z:
+                      z.write(map_path,'iraq.pmtiles')
+                      for name in GLYPH_NAMES:z.write(font_dir/name,f'glyphs/{FONT}/{name}')
+                      z.write(font_repo/'fonts'/'OFL.txt','OFL.txt')
+                      z.writestr('NOTICE.txt',f'OpenStreetMap contributors; ODbL 1.0 https://www.openstreetmap.org/copyright\nOpenMapTiles schema; Planetiler v0.8.4.\nOriginal OSM extract: https://download.geofabrik.de/asia/iraq.html\nSource SHA-256: {SOURCE_SHA}\nGlyphs: {FONT_SOURCE} commit {FONT_REF}, Noto Sans Regular, SIL OFL.\nAndroid rendering acceptance pending.\n')
+                  details=validate_zip(part)
+                  if details['map_sha256']!=MAP_SHA:raise ValueError('Map mismatch after packaging')
+                  part.rename(target)
+                  report={'schema':1,'region':'iq','format':'delini-vector-v1','release':release,'vector_source_run':SOURCE_RUN,'source_sha256':SOURCE_SHA,'font_source':FONT_SOURCE,'font_commit':FONT_REF,'bytes':target.stat().st_size,'sha256':sha(target),**details,'android_verified':False,'published':False}
+                  (out/'provenance.json').write_text(json.dumps(report,indent=2)+'\n')
+                  (out/'SHA256SUMS').write_text(f"{report['sha256']}  {target.name}\n")
+                  print(json.dumps(report,indent=2))
+              except BaseException:part.unlink(missing_ok=True);raise
+
+          if __name__=='__main__':
+              p=argparse.ArgumentParser(description=__doc__)
+              for name in ('map','provenance','font-repo','out'):p.add_argument('--'+name,type=Path,required=True)
+              p.add_argument('--release',required=True,type=int);a=p.parse_args();build(a.map,a.provenance,a.font_repo,a.out,a.release)
+          PY_PACK
+          python pack_iraq_vector.py --map input/iraq-vector-UNVERIFIED.pmtiles --provenance input/provenance.json --font-repo fonts-repo --out candidate --release "$GITHUB_RUN_ID"
+          {
+            echo '## Local vector + glyph candidate (not published)'
+            echo '```json'
+            cat candidate/provenance.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload candidate for Android validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: delini-iraq-vector-pack-UNVERIFIED
+          path: ${{ runner.temp }}/delini-vector-pack/candidate/
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
