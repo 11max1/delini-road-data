@@ -25,11 +25,45 @@ jobs:
           mkdir -p "$RUNNER_TEMP/delini-search"
           cd "$RUNNER_TEMP/delini-search"
           base=https://download.geofabrik.de/asia/iraq-latest.osm.pbf
-          curl --fail --silent --show-error --retry 3 --max-time 600 -o before.md5 "$base.md5"
-          curl --fail --silent --show-error --retry 3 --max-time 600 -o iraq-latest.osm.pbf "$base"
-          curl --fail --silent --show-error --retry 3 --max-time 600 -o after.md5 "$base.md5"
-          cmp before.md5 after.md5
-          md5sum -c before.md5
+          fetch() {
+            curl --fail --location --silent --show-error \
+              --proto '=https' --proto-redir '=https' --max-redirs 8 \
+              --retry 3 --max-time 600 --output "$1" "$2"
+          }
+          fetch before.md5 "$base.md5"
+          fetch iraq-latest.osm.pbf "$base"
+          fetch after.md5 "$base.md5"
+          test -s iraq-latest.osm.pbf
+          python - <<'PYCODE'
+          import hashlib
+          import re
+          from pathlib import Path
+
+          def parse_md5(path):
+              with open(path, 'rb') as source:
+                  raw = source.read(4097)
+              if len(raw) > 4096:
+                  raise ValueError(f'{path}: oversized checksum response')
+              value = raw.decode('ascii').strip()
+              # Accept a bare digest or one checksum for the expected PBF.
+              match = re.fullmatch(r'([0-9a-fA-F]{32})(?:[ \t]+\*?(?:\./)?iraq-latest\.osm\.pbf)?', value)
+              if match:
+                  return match.group(1).lower()
+              match = re.fullmatch(r'MD5 \((?:\./)?iraq-latest\.osm\.pbf\) = ([0-9a-fA-F]{32})', value)
+              if match:
+                  return match.group(1).lower()
+              raise ValueError(f'{path}: invalid checksum response; refusing extract')
+
+          before = parse_md5('before.md5')
+          after = parse_md5('after.md5')
+          if before != after:
+              raise SystemExit('Source changed during download; retry workflow')
+          with open('iraq-latest.osm.pbf', 'rb') as source:
+              actual = hashlib.file_digest(source, 'md5').hexdigest()
+          if actual != before:
+              raise SystemExit('Iraq PBF MD5 mismatch; refusing extract')
+          print(f'Geofabrik MD5 verified: {actual}')
+          PYCODE
           sha256sum iraq-latest.osm.pbf
       - name: Build and verify SQLite candidate
         shell: bash
