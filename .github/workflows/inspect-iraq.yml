@@ -13,22 +13,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
+    env:
+      SOURCE_RUN: "46406575276"
+      GRAPH_SHA256: cf879643ba319ea9ede79c2ba863d9781b287333c8f451c1cafe1f72fb82d4f9
+      EXPECTED_TILES: "767"
+
     steps:
       - name: Download existing Iraq graph
         uses: actions/download-artifact@v4
         with:
           name: delini-iraq-graph-UNVERIFIED
-          run-id: 46229180137
+          run-id: ${{ env.SOURCE_RUN }}
           github-token: ${{ github.token }}
           repository: 11max1/delini-road-data
           path: ${{ runner.temp }}/delini-inspect
 
       - name: Validate graph and index
         shell: bash
-        env:
-          GRAPH_SHA256: dd838ff747d8aed3b73c3b72abf85bab0470c084eb32bc6efe2e3e91c68aae2b
         run: |
           set -euo pipefail
+
           cd "$RUNNER_TEMP/delini-inspect"
 
           test -s iraq-valhalla-UNVERIFIED.tar
@@ -36,7 +40,7 @@ jobs:
           printf '%s  %s\n' \
             "$GRAPH_SHA256" \
             iraq-valhalla-UNVERIFIED.tar \
-            | sha256sum --check --status
+            | sha256sum --check
 
           python3 - <<'PY'
           from collections import Counter
@@ -50,13 +54,15 @@ jobs:
           graph = Path("iraq-valhalla-UNVERIFIED.tar")
           report = Path("inspection.md")
 
-          EXPECTED_TILES = 767
+          EXPECTED_TILES = int(os.environ["EXPECTED_TILES"])
+          SOURCE_RUN = os.environ["SOURCE_RUN"]
           INDEX_FORMAT = "<QLL"
           INDEX_SIZE = struct.calcsize(INDEX_FORMAT)
 
           archive_size = graph.stat().st_size
 
           sha = hashlib.sha256()
+
           with graph.open("rb") as source:
               for chunk in iter(
                   lambda: source.read(8388608), b""
@@ -68,6 +74,8 @@ jobs:
           if digest != os.environ["GRAPH_SHA256"]:
               raise SystemExit("SHA-256 mismatch")
 
+          print(f"SHA-256 verified: {digest}")
+
           seen = set()
           levels = Counter()
           tiles = {}
@@ -75,7 +83,9 @@ jobs:
           index_data = None
 
           with tarfile.open(graph, "r:") as archive:
+
               for position, member in enumerate(archive):
+
                   name = member.name
                   path = PurePosixPath(name)
 
@@ -86,13 +96,14 @@ jobs:
                       or "\\" in name
                   ):
                       raise SystemExit(
-                          f"Unsafe path: {name}"
+                          f"Unsafe TAR path: {name}"
                       )
 
                   if name in seen:
                       raise SystemExit(
-                          f"Duplicate entry: {name}"
+                          f"Duplicate TAR entry: {name}"
                       )
+
                   seen.add(name)
 
                   if position == 0 and name != "index.bin":
@@ -119,7 +130,10 @@ jobs:
                       )
 
                   if name == "index.bin":
-                      if member.size != EXPECTED_TILES * INDEX_SIZE:
+
+                      expected_size = EXPECTED_TILES * INDEX_SIZE
+
+                      if member.size != expected_size:
                           raise SystemExit(
                               f"Invalid index size: {member.size}"
                           )
@@ -147,6 +161,7 @@ jobs:
                       print(
                           f"index.bin: {member.size} bytes"
                       )
+
                       continue
 
                   if not re.fullmatch(
@@ -163,6 +178,7 @@ jobs:
                       )
 
                   level = int(path.parts[0])
+
                   tile_number = int(
                       "".join(path.parts[1:])[:-4]
                   )
@@ -200,6 +216,7 @@ jobs:
           for offset, graph_id, size in struct.iter_unpack(
               INDEX_FORMAT, index_data
           ):
+
               if graph_id in verified:
                   raise SystemExit(
                       f"Duplicate indexed tile: {graph_id}"
@@ -224,13 +241,14 @@ jobs:
 
           result = (
               "# Delini Iraq Graph Inspection\n\n"
-              "- Source run: 46229180137\n"
+              f"- Source run: {SOURCE_RUN}\n"
               f"- Archive size: {archive_size:,} bytes\n"
               f"- SHA-256: `{digest}`\n"
               f"- Verified tiles: {len(tiles)}\n"
               f"- Verified index entries: {len(verified)}\n"
               f"- Tile payload bytes: {total:,}\n"
               f"- Levels: {dict(sorted(levels.items()))}\n\n"
+
               "## Results\n\n"
               "- SHA-256: PASS\n"
               "- TAR structure: PASS\n"
@@ -242,10 +260,14 @@ jobs:
               "- Administrative data: PENDING\n"
               "- Timezone data: PENDING\n"
               "- Release publication: NOT PUBLISHED\n\n"
+
               "**ARCHIVE VERIFIED - RUNTIME UNVERIFIED**\n"
           )
 
-          report.write_text(result, encoding="utf-8")
+          report.write_text(
+              result,
+              encoding="utf-8"
+          )
 
           with open(
               os.environ["GITHUB_STEP_SUMMARY"],
@@ -255,6 +277,7 @@ jobs:
               summary.write(result)
 
           print(result)
+
           print(
               "DELINI IRAQ VALHALLA ARCHIVE INSPECTION PASSED"
           )
