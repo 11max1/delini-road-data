@@ -1,0 +1,147 @@
+name: Delini Iraq Search V12 - Publish expanded Android QA
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_public_qa:
+        description: 'Public QA only. I confirm ODbL attribution and corresponding database/source-access obligations are met.'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: delini-iraq-search-qa-20261201-r1
+  cancel-in-progress: false
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: 11max1/delini-road-data
+      TAG: iraq-search-qa-20261201-r1
+    steps:
+      - name: Check authorization, run and immutable artifact identity
+        env:
+          CONFIRMED: ${{ inputs.confirm_public_qa }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$GH_REPO"
+          test "$CONFIRMED" = true
+          gh api "repos/$GH_REPO/actions/runs/46655337034" > "$RUNNER_TEMP/search-run.json"
+          gh api "repos/$GH_REPO/actions/artifacts/15493553266" > "$RUNNER_TEMP/search-artifact.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ['RUNNER_TEMP'])
+          r = json.loads((p/'search-run.json').read_text())
+          a = json.loads((p/'search-artifact.json').read_text())
+          assert r['id'] == 46655337034 and r['conclusion'] == 'success' and r['run_attempt'] == 2
+          assert a['id'] == 15493553266 and a['workflow_run']['id'] == r['id'] and not a['expired']
+          assert a['name'] == 'delini-iraq-search-expanded-v12-UNVERIFIED'
+          assert a['size_in_bytes'] == 20603246
+          assert a['digest'] == 'sha256:11f96d2da6a8d04bd9d36e95649bdcd4fd5cd4ba32b8a57cf578993d110b1abb'
+          PY
+          # Refuse existing release/draft, even if a previous upload was interrupted.
+          # List via API so network/auth errors fail closed, not as a false absence.
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/search-existing-tags.txt"
+          if grep -Fxq "$TAG" "$RUNNER_TEMP/search-existing-tags.txt"; then
+            echo 'Release already exists; inspect it, never overwrite.' >&2; exit 1
+          fi
+          gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref' > "$RUNNER_TEMP/search-existing-refs.txt"
+          if grep -Fxq "refs/tags/$TAG" "$RUNNER_TEMP/search-existing-refs.txt"; then
+            echo 'Tag already exists; inspect it, never overwrite.' >&2; exit 1
+          fi
+      - name: Fetch exact candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: delini-iraq-search-expanded-v12-UNVERIFIED
+          run-id: 46655337034
+          github-token: ${{ github.token }}
+          repository: 11max1/delini-road-data
+          path: ${{ runner.temp }}/iraq-search-expanded-qa/assets
+      - name: Independently verify database and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/iraq-search-expanded-qa/assets"
+          python3 - <<'PY'
+          import hashlib, json, sqlite3
+          from contextlib import closing
+          from pathlib import Path
+          dbfile = Path('iraq-search.sqlite')
+          digest = '08977359866d827435fc7bae2fb4d881eacc8c67b1c4a2ce1d729582e6f56973'
+          source = 'e55e40e4b0f8b2b7b2cb13e1360fa29af6b05d2ec1821bdd8c2875e09de35f08'
+          release = 46655337034
+          assert {p.name for p in Path('.').iterdir()} == {'iraq-search.sqlite','NOTICE.txt','SHA256SUMS','provenance.json','validation.json'}
+          assert dbfile.stat().st_size == 67059712
+          with dbfile.open('rb') as f:
+              assert hashlib.file_digest(f, 'sha256').hexdigest() == digest
+          p = json.loads(Path('provenance.json').read_text())
+          v = json.loads(Path('validation.json').read_text())
+          assert (p['sha256'],p['bytes'],p['release'],p['source_sha256'],p['places'],p['aliases']) == (digest,67059712,release,source,162782,70004)
+          assert (p['schema'],p['region'],p['format'],p['coverage'],p['alias_coverage']) == (1,'iq','daleni-search-v1','named-nodes-tagged-addresses-closed-buildings','explicit-osm-name-tags')
+          assert p['android_verified'] is False and v['android_verified'] is False and v['checks_passed'] is True
+          assert (v['sha256'],v['release'],v['source_sha256']) == (digest,release,source)
+          expected = {'places':162782,'named_or_address_nodes':141898,'closed_building_ways':20884,'alias_entries':70004,'places_with_aliases':57937,'address_entries':119222,'places_with_addresses':52568}
+          with closing(sqlite3.connect(dbfile.resolve().as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+              assert db.execute('PRAGMA user_version').fetchone() == (1,)
+              assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+              assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+              meta = dict(db.execute('SELECT key,value FROM metadata'))
+              assert (meta['format'],meta['region_id'],meta['release'],meta['source_sha256']) == ('daleni-search-v1','iq',str(release),source)
+              assert (meta['coverage'],meta['alias_coverage']) == (p['coverage'],p['alias_coverage'])
+              queries = {
+                  'places':'SELECT COUNT(*) FROM places',
+                  'named_or_address_nodes':"SELECT COUNT(*) FROM places WHERE id LIKE 'node:%'",
+                  'closed_building_ways':"SELECT COUNT(*) FROM places WHERE id LIKE 'way:%'",
+                  'alias_entries':'SELECT COUNT(*) FROM place_aliases',
+                  'places_with_aliases':'SELECT COUNT(DISTINCT place_id) FROM place_aliases',
+                  'address_entries':'SELECT COUNT(*) FROM place_addresses',
+                  'places_with_addresses':'SELECT COUNT(DISTINCT place_id) FROM place_addresses',
+              }
+              assert {k:db.execute(q).fetchone()[0] for k,q in queries.items()} == expected == v['counts']
+              assert {'places_name','aliases_name','addresses_name'}.issubset({r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")})
+              assert db.execute("SELECT COUNT(*) FROM places WHERE length(trim(name))=0 OR length(trim(normalized_name))=0 OR lat NOT BETWEEN -90 AND 90 OR lon NOT BETWEEN -180 AND 180").fetchone() == (0,)
+          # Regenerate the checksum manifest from our exact pin, never follow a supplied filename.
+          Path('SHA256SUMS').write_text(digest+'  iraq-search.sqlite\n')
+          print('Expanded search database verified; Android acceptance pending.')
+          PY
+          sha256sum -c SHA256SUMS
+          cat > ../notes.md <<'EOF'
+          **Android Debug QA only — NOT production accepted.** Independent expanded search candidate; existing QA graph, map and old search assets remain unchanged.
+          OpenStreetMap contributors — ODbL 1.0: https://www.openstreetmap.org/copyright
+          Data source: https://download.geofabrik.de/asia/iraq.html
+          Exact source PBF SHA-256: e55e40e4b0f8b2b7b2cb13e1360fa29af6b05d2ec1821bdd8c2875e09de35f08
+          Source build: https://github.com/11max1/delini-road-data/actions/runs/46655337034 (attempt 2).
+          The downloadable SQLite is the corresponding expanded search database. See NOTICE and provenance; publisher must fulfil ODbL attribution and applicable source-access obligations.
+          Search has 162782 records, 70004 explicit aliases and 119222 address-index entries. Coverage varies; relation geometries excluded; building representative points are not confirmed entrances.
+          This search extract is from a different snapshot than the existing road and vector QA packages. It is NOT a same-source signed cohort or a production release. Do not overwrite assets; publish a new tag for changes.
+          EOF
+      - name: Verify draft assets and publish only as QA prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/iraq-search-expanded-qa"
+          gh release create "$TAG" assets/* --repo "$GH_REPO" --target main --draft --prerelease --title 'Delini Iraq expanded search V12 Android QA (not production)' --notes-file notes.md
+          gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id" > release-id.txt
+          test "$(wc -l < release-id.txt)" -eq 1
+          id="$(cat release-id.txt)"
+          gh api "repos/$GH_REPO/releases/$id" > draft.json
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          r = json.loads(Path('draft.json').read_text())
+          assert r['draft'] and r['prerelease']
+          expected = {}
+          for p in Path('assets').iterdir():
+              with p.open('rb') as f:
+                  expected[p.name] = (p.stat().st_size,'sha256:'+hashlib.file_digest(f,'sha256').hexdigest())
+          actual = {a['name']:(a['size'],a['digest']) for a in r['assets'] if a['state']=='uploaded'}
+          assert len(r['assets']) == len(expected) and actual == expected, 'Asset mismatch; leave draft unpublished'
+          PY
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '{html_url,draft,prerelease,assets:[.assets[]|{name,size,digest}]}'
+          echo 'Expanded search QA published. Production remains disabled.' >> "$GITHUB_STEP_SUMMARY"
